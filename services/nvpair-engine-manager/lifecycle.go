@@ -149,6 +149,11 @@ func (e *Executor) doStart(ctx context.Context, st *engineState, engine string, 
 	if e.shuttingDown.Load() || e.stopWaiting(st) {
 		return context.Canceled
 	}
+	if st.retryUpdateRecovery {
+		if err := recoverStagedEngineInstall(st); err != nil {
+			return err
+		}
+	}
 
 	st.mu.Lock()
 	running := st.running
@@ -292,6 +297,17 @@ func (e *Executor) doStart(ctx context.Context, st *engineState, engine string, 
 }
 
 func (e *Executor) bringUp(ctx context.Context, st *engineState, engine string, rt Runtime, port int, vars map[string]string, allowLanBind bool) error {
+	// A live marker the engine wrote under another owner means a second
+	// instance here would collide with it; the marker's own stop belongs to
+	// that owner, so refuse rather than double-serve.
+	if bsf := rt.BlockStartFiles; bsf != nil && len(bsf.Globs) > 0 {
+		if marker := blockingStartMarker(bsf); marker != "" {
+			slog.Info("start blocked by a live engine marker", "engine", engine, "marker", marker)
+			err := fmt.Errorf("%s is already serving elsewhere (app or another launcher); stop it first", st.manifest.DisplayName)
+			e.reportStartFailedUnlessShuttingDown(ctx, engine, err)
+			return err
+		}
+	}
 	if rt.modeOrDefault() == "command" {
 		return e.bringUpCommand(ctx, st, engine, rt, port, vars, allowLanBind)
 	}
@@ -542,6 +558,9 @@ func (e *Executor) Stop(engine string) error {
 	// Explicit commands must finish the client's transitional state even when
 	// the engine was already stopped and doStop had no change to announce.
 	if stopErr == nil {
+		if st.retryUpdateRecovery {
+			stopErr = recoverStagedEngineInstall(st)
+		}
 		e.emitState(engine)
 	}
 	return errors.Join(stopErr, setErr)
