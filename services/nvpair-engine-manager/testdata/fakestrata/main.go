@@ -4,7 +4,9 @@
 // Command fake-strata stands in for Strata's CLI in the engine-manager
 // tests. It honours the contract the bundled strata.json pins: `launch`
 // brings up an HTTP server on the requested port and exits immediately,
-// like Strata's daemonizer; `launch --stop` stops it; `models list
+// like Strata's daemonizer; `launch --stop --preset NAME` stops that one
+// launch and a bare `launch --stop` stops every launch on the machine,
+// which is why PAIR always names its own; `models list
 // --output json` prints the recorded run configs, which needs no running
 // server; and `install --family f --model m --yes` records a model
 // without serving. The served model id is the placeholder lower(family-
@@ -12,9 +14,9 @@
 // "qwen3.8-flash-next-q2_0". State lives under $HOME/.fake-strata so a
 // test that redirects HOME sees an isolated install.
 //
-// POSIX only: detachment uses Setsid. It lives under testdata/ so the
-// module's own `go build ./...` and `go vet ./...` skip it; the tests
-// build it explicitly.
+// Detachment is platform-specific and lives in detach_unix.go and
+// detach_windows.go. It sits under testdata/ so the module's own
+// `go build ./...` and `go vet ./...` skip it; the tests build it explicitly.
 package main
 
 import (
@@ -25,14 +27,41 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 )
 
-func stateDir() string   { return filepath.Join(os.Getenv("HOME"), ".fake-strata") }
-func statePath() string  { return filepath.Join(stateDir(), "running.json") }
+func stateDir() string { return filepath.Join(os.Getenv("HOME"), ".fake-strata") }
+
+// running-<preset>.json is the fake's stand-in for Strata's per-instance
+// runtime record: it says which port a named launch is serving on, which is how
+// `launch --stop` finds the server to stop. One file per preset is what makes
+// `--stop --preset NAME` address exactly one launch.
+func statePathFor(preset string) string {
+	return filepath.Join(stateDir(), "running-"+preset+".json")
+}
+
+func statePathGlob() string { return filepath.Join(stateDir(), "running-*.json") }
+
+// unnamedPreset names the launch a `strata launch` without --save-preset
+// creates. Real Strata derives it from the model it serves; one fixed name is
+// enough here because what the tests exercise is that a preset-named stop
+// reaches one launch and a bare stop reaches every launch.
+const unnamedPreset = "unnamed"
+
+func presetOf(args []string) string {
+	// A launch names itself with --save-preset; the server it detaches is
+	// handed that name as --preset, which is how `serve` knows which state
+	// file belongs to it.
+	for _, flag := range []string{"--preset", "--save-preset"} {
+		if preset := flagValue(args, flag); preset != "" {
+			return preset
+		}
+	}
+	return unnamedPreset
+}
 func modelsPath() string { return filepath.Join(stateDir(), "models.json") }
 
 type runningState struct {
@@ -90,7 +119,11 @@ func main() {
 	case "launch":
 		for _, a := range args {
 			if a == "--stop" {
-				stop()
+				stop(args)
+				return
+			}
+			if a == "--plan" {
+				plan(args)
 				return
 			}
 		}
@@ -104,6 +137,42 @@ func main() {
 	default:
 		log.Fatalf("fake-strata: unsupported invocation: %s", strings.Join(args, " "))
 	}
+}
+
+// plan answers `launch --plan --output json`, the read-only call PAIR uses to
+// learn which model this machine would run. A test names that model with
+// FAKE_STRATA_PLAN_FAMILY and FAKE_STRATA_PLAN_MODEL; with neither set the fake
+// refuses, as a CLI that cannot decide does, so a test that sets nothing drives
+// PAIR's fallback to the model its manifest names.
+func plan(args []string) {
+	family, model := os.Getenv("FAKE_STRATA_PLAN_FAMILY"), os.Getenv("FAKE_STRATA_PLAN_MODEL")
+	if family == "" || model == "" {
+		fmt.Fprintln(os.Stderr, "fake-strata: cannot plan a launch: no model fits (set FAKE_STRATA_PLAN_*)")
+		os.Exit(2)
+	}
+	out, err := json.Marshal(map[string]any{
+		"schema_version": 1,
+		"ok":             true,
+		"plan": map[string]any{
+			"profile": "launch-" + strings.ToLower(model),
+			// The real plan carries the port, access kind and context it
+			// would use; PAIR sets those itself, so a test that ever reads
+			// them would be testing the wrong thing, and 8080 is what the
+			// vendor's own default is.
+			"settings": map[string]any{
+				"schema": "strata.launch/1", "name": model, "family": family, "model": model,
+				"context": 32768, "access": "local", "port": 8080,
+			},
+		},
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	if !slices.Contains(args, "--output") {
+		fmt.Printf("Plan for '%s':\n  model %s %s\nNothing was changed.\n", model, family, model)
+		return
+	}
+	fmt.Println(string(out))
 }
 
 // launch mirrors `strata launch ...`: it records the selected model,
@@ -135,8 +204,8 @@ func launch(args []string) {
 	if err != nil {
 		log.Fatal(err)
 	}
-	child := exec.Command(self, "serve", "--port", port, "--name", name)
-	child.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	child := exec.Command(self, "serve", "--port", port, "--name", name, "--preset", presetOf(args))
+	detachChild(child)
 	child.Stdin = nil
 	child.Stdout = logFile
 	child.Stderr = logFile
@@ -154,11 +223,12 @@ func serve(args []string) {
 	if port == "" || name == "" {
 		log.Fatal("fake-strata: serve needs --port and --name")
 	}
+	preset := presetOf(args)
 	if err := os.MkdirAll(stateDir(), 0o755); err != nil {
 		log.Fatal(err)
 	}
 	data, _ := json.Marshal(runningState{Port: mustAtoi(port), Name: name})
-	if err := os.WriteFile(statePath(), data, 0o644); err != nil {
+	if err := os.WriteFile(statePathFor(preset), data, 0o644); err != nil {
 		log.Fatal(err)
 	}
 
@@ -175,7 +245,7 @@ func serve(args []string) {
 	mux.HandleFunc("/test-stop", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("stopping"))
 		go func() {
-			_ = os.Remove(statePath())
+			_ = os.Remove(statePathFor(preset))
 			_ = srv.Close()
 		}()
 	})
@@ -184,12 +254,33 @@ func serve(args []string) {
 	}
 }
 
-// stop mirrors `strata launch --stop`: no arguments, so it finds the
-// running server through the state file written under HOME.
-func stop() {
-	data, err := os.ReadFile(statePath())
+// stop mirrors `strata launch --stop [--preset NAME]`: with a preset it stops
+// that one launch, without one it stops every launch the state files record.
+// That distinction is what the manifest relies on: the Stop button owns the
+// launch PAIR named and must leave a launch the person started themselves
+// serving. A name with nothing running under it is a successful no-op, as it is
+// for the real CLI.
+func stop(args []string) {
+	preset := flagValue(args, "--preset")
+	targets := []string{statePathFor(preset)}
+	if preset == "" {
+		matches, err := filepath.Glob(statePathGlob())
+		if err != nil {
+			return
+		}
+		targets = matches
+	}
+	for _, path := range targets {
+		stopOne(path)
+	}
+}
+
+// stopOne asks the server recorded in path to shut down and waits for its port
+// to close, so the manager's health poll sees a stopped engine promptly.
+func stopOne(path string) {
+	data, err := os.ReadFile(path)
 	if err != nil {
-		return // nothing running
+		return // nothing running under this name
 	}
 	var st runningState
 	if json.Unmarshal(data, &st) == nil && st.Port != 0 {
@@ -199,8 +290,6 @@ func stop() {
 			_ = resp.Body.Close()
 		}
 	}
-	// Wait for the port to close so the manager's health poll sees a
-	// stopped engine promptly.
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		client := &http.Client{Timeout: 500 * time.Millisecond}
@@ -211,7 +300,7 @@ func stop() {
 		_ = resp.Body.Close()
 		time.Sleep(200 * time.Millisecond)
 	}
-	_ = os.Remove(statePath())
+	_ = os.Remove(path)
 }
 
 func listModels() {

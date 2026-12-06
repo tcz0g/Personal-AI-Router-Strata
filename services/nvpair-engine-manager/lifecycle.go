@@ -223,6 +223,14 @@ func (e *Executor) doStart(ctx context.Context, st *engineState, engine string, 
 	if !pathInstalled {
 		return fmt.Errorf("engine %q is not installed", engine)
 	}
+	// About to run an instance of PAIR's own, so give it the model the engine
+	// picks for this hardware if nobody chose one. Nothing above wrote to the
+	// engine's settings, and an adopted instance returned with its own model.
+	if err := e.seedStrataLaunchModel(ctx, st, engine); err != nil {
+		slog.Warn("could not ask the engine which model fits this computer; starting on the manifest's",
+			"engine", engine, "error", err)
+	}
+	rt = st.plat.Runtime
 	// An engine whose model is a launch argument cannot start without one. vLLM
 	// would serve, and first download, a default model of its own instead.
 	if flag := modelLaunchFlag(st.manifest); flag != "" {
@@ -243,8 +251,8 @@ func (e *Executor) doStart(ctx context.Context, st *engineState, engine string, 
 	vars := st.pathVars()
 	vars["host"] = effectiveBind(rt.Bind, opts.Bind)
 	vars["port"] = strconv.Itoa(port)
-	if rt.CLI != "" {
-		vars["cli"] = expandPath(rt.CLI)
+	if cli := st.resolvedCLI(rt); cli != "" {
+		vars["cli"] = cli
 	}
 
 	// Report the start while it runs, which for vLLM can be minutes of
@@ -670,8 +678,8 @@ func (e *Executor) runCommandStop(st *engineState, engine string, rt Runtime, po
 	}
 	vars := st.pathVars()
 	vars["port"] = strconv.Itoa(port)
-	if rt.CLI != "" {
-		vars["cli"] = expandPath(rt.CLI)
+	if cli := st.resolvedCLI(rt); cli != "" {
+		vars["cli"] = cli
 	}
 	argv, err := resolveArgs(sp.Cmd, vars)
 	if err != nil {

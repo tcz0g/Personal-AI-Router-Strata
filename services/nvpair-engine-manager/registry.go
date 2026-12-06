@@ -242,6 +242,50 @@ type Runtime struct {
 	// second instance would collide with it. Markers whose process died are
 	// ignored, and PAIR never deletes one.
 	BlockStartFiles *BlockStartFiles `json:"block_start_files,omitempty"`
+	// LoadedModelFiles reports what a running instance serves by reading the
+	// state files the engine writes for itself. It is a fallback, used only when
+	// the engine refuses to answer a query about what it serves: Strata keeps an
+	// API key on an instance the person started themselves, so /health answers
+	// and GET /v1/models is a 401.
+	LoadedModelFiles *LoadedModelFiles `json:"loaded_model_files,omitempty"`
+	// CLIComponent resolves {cli} through a pointer file the engine keeps for
+	// its own command-line tool, for the case where no detect path matched:
+	// the engine stores the tool under a folder named for its version, and a
+	// fixed manifest path would name a version that no longer exists. Like a
+	// detect path, a match here means the engine is installed.
+	CLIComponent *CLIComponent `json:"cli_component,omitempty"`
+}
+
+// CLIComponent names the engine's own record of which component folder holds
+// the live copy of its command-line tool.
+type CLIComponent struct {
+	// PointerFiles are the JSON files to try, in order, expanded with the
+	// manifest's path rules. A list because an engine's state may live under
+	// more than one root - Strata uses $XDG_DATA_HOME/strata when that
+	// variable is set and ~/.local/share/strata when it is not. An empty list
+	// turns the resolution off, so a user override can.
+	PointerFiles []string `json:"pointer_files"`
+	// FolderField is the key inside a pointer file naming the folder to enter,
+	// relative to the pointer's own directory. Required rather than defaulted:
+	// the value selects a folder PAIR then executes inside.
+	FolderField string `json:"folder_field"`
+	// Entry is the slash-separated path of the tool inside that folder, for
+	// example "bin/strata". A platform block gives the platform's spelling
+	// ("bin/strata.cmd" on Windows).
+	Entry string `json:"entry"`
+}
+
+// LoadedModelFiles points at the engine-written JSON files that record the
+// model an instance serves. Globs and PortField follow the same rules as
+// adopt_port_files. PortField is required: an engine that writes one record per
+// instance otherwise answers for every instance on the machine, and a model
+// served on a port PAIR is not pointed at is not one it can route to.
+type LoadedModelFiles struct {
+	Globs     []string `json:"globs"`
+	PortField string   `json:"port_field"`
+	// Field is the dot-separated key inside a file whose value names a model: a
+	// string, or an array of strings.
+	Field string `json:"field"`
 }
 
 // BlockStartFiles names JSON markers whose recorded process gates a start.
@@ -272,10 +316,16 @@ type AdoptPortFiles struct {
 // InstanceInfo maps fields of the engine's launch config file for display.
 // Host and Model fall back to the ready file's own fields when absent.
 type InstanceInfo struct {
-	ConfigDir   string `json:"config_dir"`
-	StripPrefix string `json:"strip_prefix,omitempty"`
-	ArgsField   string `json:"args_field,omitempty"`
-	ModelField  string `json:"model_field,omitempty"`
+	// ConfigDirs are the directories the engine's launch config may live in,
+	// tried in order and expanded with the manifest's path rules. A list
+	// because an engine may keep its state under more than one root - Strata
+	// uses $XDG_STATE_HOME/strata when that variable is set and
+	// ~/.local/state/strata when it is not - and the config belongs under
+	// whichever root the running instance actually used.
+	ConfigDirs  []string `json:"config_dirs"`
+	StripPrefix string   `json:"strip_prefix,omitempty"`
+	ArgsField   string   `json:"args_field,omitempty"`
+	ModelField  string   `json:"model_field,omitempty"`
 }
 
 // AutoLaunch configures start-time launch arguments. The only kind is
@@ -320,6 +370,12 @@ type EditableLaunch struct {
 	FixedArgs  []string        `json:"fixed_args"`
 	Controls   []LaunchControl `json:"controls"`
 	StartIndex int             `json:"start_index,omitempty"`
+	// ReservedFlags names fixed flags the user's own arguments may not repeat.
+	// Fixed args are emitted before the user's literal arguments, and most
+	// engines let the last occurrence of a flag win, so a repeat in the literal
+	// tail silently un-fixes the policy - which is why the value-bearing fixed
+	// flags are listed here and refused at configure time.
+	ReservedFlags []string `json:"reserved_flags,omitempty"`
 }
 
 // LaunchControl binds CLI/environment syntax to PAIR policy fields. Value is a
@@ -986,8 +1042,47 @@ func (p *Platform) validate(key string) error {
 		if p.Runtime.Ready == nil || p.Runtime.Ready.JSONMatch == nil {
 			return fmt.Errorf("platform %q: adopt_port_files requires runtime.ready with a json_match, so an adopted listener is positively identified as this engine", key)
 		}
-		if ii := apf.InstanceInfo; ii != nil && strings.TrimSpace(ii.ConfigDir) == "" {
-			return fmt.Errorf("platform %q: adopt_port_files.instance_info needs config_dir", key)
+		if ii := apf.InstanceInfo; ii != nil {
+			if len(ii.ConfigDirs) == 0 {
+				return fmt.Errorf("platform %q: adopt_port_files.instance_info needs config_dirs", key)
+			}
+			for _, dir := range ii.ConfigDirs {
+				if strings.TrimSpace(dir) == "" {
+					return fmt.Errorf("platform %q: adopt_port_files.instance_info config_dirs cannot be blank", key)
+				}
+			}
+		}
+	}
+	if lmf := p.Runtime.LoadedModelFiles; lmf != nil && len(lmf.Globs) > 0 {
+		// Empty globs are legal like the siblings: a user override deep-merges,
+		// so replacing the list with [] disables the fallback.
+		if strings.TrimSpace(lmf.Field) == "" || strings.TrimSpace(lmf.PortField) == "" {
+			return fmt.Errorf("platform %q: loaded_model_files needs both field and port_field, "+
+				"or the records of every instance on the machine answer for this one", key)
+		}
+		for _, g := range lmf.Globs {
+			if strings.TrimSpace(g) == "" {
+				return fmt.Errorf("platform %q: loaded_model_files glob cannot be blank", key)
+			}
+			if _, err := filepath.Match(g, ""); errors.Is(err, filepath.ErrBadPattern) {
+				return fmt.Errorf("platform %q: loaded_model_files glob %q is not a valid glob pattern", key, g)
+			}
+		}
+	}
+	if cc := p.Runtime.CLIComponent; cc != nil && len(cc.PointerFiles) > 0 {
+		// An empty list is legal like the siblings: a user override deep-merges,
+		// so replacing the list with [] turns the resolution off.
+		if p.Runtime.modeOrDefault() != "command" || strings.TrimSpace(p.Runtime.CLI) == "" {
+			return fmt.Errorf("platform %q: cli_component resolves the {cli} a command-mode engine runs, "+
+				"so it needs runtime.mode \"command\" with a cli", key)
+		}
+		if strings.TrimSpace(cc.FolderField) == "" || strings.TrimSpace(cc.Entry) == "" {
+			return fmt.Errorf("platform %q: cli_component needs both folder_field and entry", key)
+		}
+		for _, f := range cc.PointerFiles {
+			if strings.TrimSpace(f) == "" {
+				return fmt.Errorf("platform %q: cli_component pointer_files cannot be blank", key)
+			}
 		}
 	}
 	if bsf := p.Runtime.BlockStartFiles; bsf != nil && len(bsf.Globs) > 0 {

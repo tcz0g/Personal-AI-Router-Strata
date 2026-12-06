@@ -892,20 +892,20 @@ func TestBundledVLLMManifest_DeclaresTheModelActionsTheStackReliesOn(t *testing.
 func TestPlatformValidate_AdoptPorts(t *testing.T) {
 	p := Platform{Runtime: Runtime{
 		Bin:        "engine-bin",
-		Port:       8091,
+		Port:       17832,
 		AdoptPorts: []int{8080},
 		Ready:      &Probe{HTTP: "http://127.0.0.1:{port}/health", Status: 200},
 	}}
 	require.ErrorContains(t, p.validate("linux/amd64"), "json_match")
 	p.Runtime.Ready.JSONMatch = &ProbeJSONMatch{Field: "service", Value: "strata"}
 	require.NoError(t, p.validate("linux/amd64"))
-	p.Runtime.AdoptPorts = []int{8091}
+	p.Runtime.AdoptPorts = []int{17832}
 	require.ErrorContains(t, p.validate("linux/amd64"), "must not repeat")
 	p.Runtime.AdoptPorts = []int{0}
 	require.ErrorContains(t, p.validate("linux/amd64"), "not a port")
 	p2 := Platform{Runtime: Runtime{
 		Bin:            "engine-bin",
-		Port:           8091,
+		Port:           17832,
 		AdoptPortFiles: &AdoptPortFiles{Globs: []string{"~/state/*.ready.json"}},
 		Ready:          &Probe{HTTP: "http://127.0.0.1:{port}/health", Status: 200},
 	}}
@@ -919,7 +919,9 @@ func TestPlatformValidate_AdoptPorts(t *testing.T) {
 	require.NoError(t, p2.validate("linux/amd64"))
 	p2.Runtime.AdoptPortFiles.Globs = []string{"~/state/*.ready.json"}
 	p2.Runtime.AdoptPortFiles.InstanceInfo = &InstanceInfo{}
-	require.ErrorContains(t, p2.validate("linux/amd64"), "instance_info needs config_dir")
-	p2.Runtime.AdoptPortFiles.InstanceInfo = &InstanceInfo{ConfigDir: "~/state/launch"}
+	require.ErrorContains(t, p2.validate("linux/amd64"), "instance_info needs config_dirs")
+	p2.Runtime.AdoptPortFiles.InstanceInfo = &InstanceInfo{ConfigDirs: []string{"~/state/launch"}}
 	require.NoError(t, p2.validate("linux/amd64"))
+	p2.Runtime.AdoptPortFiles.InstanceInfo = &InstanceInfo{ConfigDirs: []string{"~/state/launch", " "}}
+	require.ErrorContains(t, p2.validate("linux/amd64"), "config_dirs cannot be blank")
 }

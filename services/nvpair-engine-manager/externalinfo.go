@@ -5,11 +5,10 @@ package main
 
 import (
 	"encoding/json"
-	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 
 	settings "nvpair-shared/enginesettings"
 )
@@ -33,7 +32,11 @@ func (e *Executor) externalInstance(st *engineState, port int) *settings.Externa
 		portField = "port"
 	}
 	for _, g := range apf.Globs {
-		matches, err := filepath.Glob(expandPath(g))
+		expanded, ok := expandProbeGlob(g)
+		if !ok {
+			continue
+		}
+		matches, err := filepath.Glob(expanded)
 		if err != nil {
 			continue
 		}
@@ -44,7 +47,10 @@ func (e *Executor) externalInstance(st *engineState, port int) *settings.Externa
 			}
 			// A stale ready file for a dead instance must not describe the
 			// live port; the same check discovery would want if it re-probed.
-			if pid := intField(doc, "pid"); pid > 0 && !processAlive(pid) {
+			// pidAlive is the platform's own probe: the signal-0 trick this used
+			// to call is not implemented on Windows, where it reported every
+			// process dead and so dropped every external instance there.
+			if pid := intField(doc, "pid"); pid > 0 && !pidAlive(pid) {
 				continue
 			}
 			info := &settings.ExternalInstance{
@@ -55,15 +61,19 @@ func (e *Executor) externalInstance(st *engineState, port int) *settings.Externa
 			}
 			base := strings.TrimSuffix(filepath.Base(path), ".ready.json")
 			base = strings.TrimPrefix(base, ii.StripPrefix)
-			preset := stripTrailingHexToken(base)
-			if preset == "" {
-				continue
-			}
-			info.Preset = preset
-			configPath := filepath.Join(expandPath(ii.ConfigDir), preset+".json")
-			cfg := readJSONDoc(configPath)
+			info.Preset = stripTrailingHexToken(base)
+			cfg, configPath := launchConfig(ii, info.Preset)
 			if cfg == nil {
-				continue
+				// The config enriches the row; it does not decide whether the
+				// instance exists. Strata's own desktop app starts instances
+				// that have no Terminal launch config at all, and the ready
+				// file still says what is listening on which port - so a
+				// missing config leaves the arguments out rather than hiding
+				// an engine the user can see running.
+				slog.Debug("running instance has no launch config to read",
+					"instance", info.Preset, "ready_file", path,
+					"tried", strings.Join(ii.ConfigDirs, " "))
+				return info
 			}
 			info.ConfigFile = configPath
 			if h := stringField(cfg, "host"); h != "" {
@@ -85,13 +95,33 @@ func (e *Executor) externalInstance(st *engineState, port int) *settings.Externa
 	return nil
 }
 
+// launchConfig finds the engine's own run config for one instance, trying each
+// directory the manifest names, and returns it with the path it came from.
+// Returns nil when none of them hold a readable file.
+func launchConfig(ii *InstanceInfo, preset string) (map[string]any, string) {
+	for _, dir := range ii.ConfigDirs {
+		candidate := filepath.Join(expandPath(dir), preset+".json")
+		if cfg := readJSONDoc(candidate); cfg != nil {
+			return cfg, candidate
+		}
+	}
+	return nil, ""
+}
+
 func readJSONDoc(path string) map[string]any {
 	data, err := os.ReadFile(path)
 	if err != nil {
+		// A file that is simply not there is a normal answer here (the engine
+		// was started without a run config, or its marker was cleaned up);
+		// anything else means PAIR could not look, which is worth a line.
+		if !os.IsNotExist(err) {
+			slog.Debug("engine state file could not be read", "path", path, "err", err)
+		}
 		return nil
 	}
 	var doc map[string]any
 	if err := json.Unmarshal(data, &doc); err != nil {
+		slog.Debug("engine state file is not readable JSON", "path", path, "err", err)
 		return nil
 	}
 	return doc
@@ -154,14 +184,4 @@ func stripTrailingHexToken(s string) string {
 		}
 	}
 	return s[:i]
-}
-
-func processAlive(pid int) bool {
-	p, err := os.FindProcess(pid)
-	if err != nil {
-		return false
-	}
-	sigErr := p.Signal(syscall.Signal(0))
-	// EPERM means the process exists but belongs to someone else.
-	return sigErr == nil || errors.Is(sigErr, syscall.EPERM)
 }

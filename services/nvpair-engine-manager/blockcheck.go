@@ -6,6 +6,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"log/slog"
 	"os"
 	"path/filepath"
 )
@@ -15,6 +16,16 @@ import (
 // a fake. haveStarted says the marker carried a creation time to compare
 // (started is then that value); without one, PID existence alone decides.
 type markerLiveness func(pid int64, started int64, haveStarted bool) bool
+
+// blockStartMarkerLimit bounds how many markers one glob contributes to the
+// double-serve guard. An engine writes one marker per instance it has launched
+// and usually cleans it up, so a real machine has a handful; the bound exists
+// only because the directory is the engine's, not PAIR's, and a scan that reads
+// everything in it is work PAIR takes on someone else's behalf. Names come back
+// sorted, so cutting the list drops an arbitrary tail rather than the oldest,
+// and a live instance in that tail would let PAIR start a second serve: the
+// count is reported, because nothing else about the refusal would say so.
+const blockStartMarkerLimit = 1024
 
 // blockingStartMarker returns the first block_start_files marker that still
 // records a live process: the engine is already serving under another owner
@@ -32,12 +43,19 @@ func scanBlockStartMarkers(bsf *BlockStartFiles, live markerLiveness) string {
 	}
 	seen := map[string]bool{}
 	for _, g := range bsf.Globs {
-		files, err := filepath.Glob(expandPath(g))
-		if err != nil {
+		expanded, ok := expandProbeGlob(g)
+		if !ok {
 			continue
 		}
-		if len(files) > 64 { // engines keep one marker per live instance
-			files = files[:64]
+		files, err := filepath.Glob(expanded)
+		if err != nil {
+			slog.Warn("block_start_files glob is not usable", "glob", g, "err", err)
+			continue
+		}
+		if len(files) > blockStartMarkerLimit {
+			slog.Warn("start-block markers exceed the number the guard reads",
+				"glob", g, "found", len(files), "read", blockStartMarkerLimit)
+			files = files[:blockStartMarkerLimit]
 		}
 		for _, path := range files {
 			if seen[path] {
@@ -55,6 +73,10 @@ func scanBlockStartMarkers(bsf *BlockStartFiles, live markerLiveness) string {
 func markerRecordsLiveProcess(path, pidField, startedField string, live markerLiveness) bool {
 	data, err := os.ReadFile(path)
 	if err != nil {
+		// A marker that cannot be read is ignored, which is the safe reading
+		// of the contract - but it also means the double-serve guard is not
+		// looking, and that is worth one line when a user reports a collision.
+		slog.Debug("start-block marker could not be read", "path", path, "err", err)
 		return false
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))
@@ -63,6 +85,7 @@ func markerRecordsLiveProcess(path, pidField, startedField string, live markerLi
 	dec.UseNumber()
 	var doc map[string]any
 	if err := dec.Decode(&doc); err != nil {
+		slog.Debug("start-block marker is not readable JSON", "path", path, "err", err)
 		return false
 	}
 	pid, ok := markerInt(doc[pidField])
